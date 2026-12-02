@@ -107,3 +107,10 @@ This repository contains two Python scripts:
    - Simulates leaderboard operations and queries to validate their functionality.
 
 ---
+
+## Season rollover
+
+Follow [the season transition guide](scripts/manual_season_transition_instructions)
+for the reusable agent prompt, season ID and rating-cap date checklist, coordinated
+deployment, and verified three-table backup/reset. Update the website at the same
+time. A fresh season does not require recalculating old averages.

@@ -1,5 +1,6 @@
 # config.py
 import os
+from datetime import datetime, timezone
 
 SEASON = int(os.environ.get("CURRENT_SEASON", "20"))
 TABLE_SUFFIX = f"_season{SEASON}"
@@ -17,3 +18,9 @@ NORMALIZED_TABLES = {
     "players": "players",
     "milestone_tracking": "milestone_tracking",
 }
+
+# Rating cap configurations (Brugdar)
+RATING_CAP_SEASON_START = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
+RATING_CAP_START = 8500
+RATING_CAP_STEP_PER_DAY = 50
+RATING_CAP_MAX = 12500

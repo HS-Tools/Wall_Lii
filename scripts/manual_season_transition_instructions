@@ -1,65 +1,154 @@
+# Season rollover: bot, Lambdas, Supabase, and website
 
+## Reusable prompt
 
-# Manual Season Transition Instructions
+Copy this into your agent chat, filling in the UTC date:
 
-## 1. Export Important Tables (Replace YOUR_PASSWORD)
+> Prepare the next Wallii season using scripts/manual_season_transition_instructions
+> in HS-Tools/Wall_Lii and the Season rollover section in JimLiu0/wall-lii-app/README.md.
+> The new season starts on <YYYY-MM-DD> at 00:00 UTC for rating-cap calculations.
+> Inspect deployed and checked-in season settings, report mismatches, and target
+> exactly the confirmed current season + 1. Update every active season ID reference
+> and all four rating-cap anchors across both repositories. Preserve unrelated work.
+> Run the season-cap tests and website lint, and show the resulting configuration.
+> Prepare the deployment and backup/reset steps; do not push, deploy, or clear data
+> unless I explicitly request those actions. This is a fresh season, so do not
+> recalculate old averages.
 
-Run the following commands locally to export the three key tables from Supabase via the connection pooler:
+For an already-started season, explicitly give the target ID and say to keep it;
+do not increment again. Season 20 was confirmed on December 2, 2026; this is a
+historical note, not the source of truth for future rollovers.
+
+## 1. Inspect the actual configuration
+
+Confirm the new UTC start date with the operator. Do not infer it from when the
+command runs. The cap uses whole 24-hour periods from midnight UTC, independently
+of the Pacific-time day/week boundaries used for leaderboard summaries.
+
+Inspect the deployed Lambda environment, deployed code, SAM parameters, and local
+configuration. Currently both leaderboard Lambda handlers assign CURRENT_SEASON
+as a literal, so their code does NOT read the environment override. Updating only
+SAM or .env is insufficient. config.py does read CURRENT_SEASON from the environment.
+If the handlers are later changed to read it, the deployed environment takes precedence.
 
 ```bash
-# Export leaderboard_snapshots
-PGPASSWORD="YOUR_PASSWORD" psql \
-  -h aws-0-us-east-1.pooler.supabase.com \
-  -p 5432 \
-  -d postgres \
-  -U postgres.xtivasurpzvcbomieuba \
-  -c "\COPY public.leaderboard_snapshots TO 'leaderboard_snapshots.csv' WITH CSV HEADER"
-
-# Export current_leaderboard
-PGPASSWORD="YOUR_PASSWORD" psql \
-  -h aws-0-us-east-1.pooler.supabase.com \
-  -p 5432 \
-  -d postgres \
-  -U postgres.xtivasurpzvcbomieuba \
-  -c "\COPY public.current_leaderboard TO 'current_leaderboard.csv' WITH CSV HEADER"
-
-# Export daily_leaderboard_stats
-PGPASSWORD="YOUR_PASSWORD" psql \
-  -h aws-0-us-east-1.pooler.supabase.com \
-  -p 5432 \
-  -d postgres \
-  -U postgres.xtivasurpzvcbomieuba \
-  -c "\COPY public.daily_leaderboard_stats TO 'daily_leaderboard_stats.csv' WITH CSV HEADER"
+rg -n 'CURRENT_SEASON|CurrentSeason|season[0-9]+|seasonId|season_id|RATING_CAP_SEASON_START' config.py lambda-functions scripts src
 ```
 
-## 2. Update Season
+Inspect only relevant .env keys without printing credentials. Check deployment
+targets and any remote bot environment overrides before deciding the effective
+season. Update the target to exactly the confirmed current season + 1 unless the
+operator explicitly supplied an already-started target season.
 
-Increment the current season by one in each active configuration location:
+## 2. Update season IDs and cap dates together
 
-- `config.py`: `SEASON` fallback.
-- `lambda-functions/template.yaml`: `CurrentSeason` default.
-- Both leaderboard Lambda `lambda_function.py` files: `CURRENT_SEASON`.
-- `scripts/current_leaderboard_write.py`: `CURRENT_SEASON` and season-specific table names.
-- `scripts/populate_test_data.py`: `CURRENT_SEASON` fallback.
-- Any `CURRENT_SEASON` environment overrides, including `.env` when present.
+Season ID locations:
 
-Scripts importing `config.SEASON` pick up the new default automatically.
+- config.py: SEASON fallback and CURRENT_SEASON environment override.
+- lambda-functions/template.yaml: CurrentSeason default.
+- lambda-functions/current_leaderboard/lambda_function.py: CURRENT_SEASON.
+- lambda-functions/leaderboard_snapshots/lambda_function.py: CURRENT_SEASON.
+- scripts/current_leaderboard_write.py: CURRENT_SEASON and season-specific table names.
+- scripts/populate_test_data.py: CURRENT_SEASON fallback.
+- Active environment overrides, including .env consumed by lambda-functions/deploy.sh.
 
-## 3. Rebuild and Deploy Lambda Functions
+The rating-cap date is separate from the season ID. Update all four anchors to
+represent the same midnight UTC instant:
 
-Run the following to rebuild and redeploy your AWS Lambda functions:
+| Repository/file | Setting and format |
+| --- | --- |
+| Bot config.py | RATING_CAP_SEASON_START = datetime(YEAR, MONTH, DAY, 0, 0, tzinfo=timezone.utc) |
+| Bot lambda-functions/leaderboard_snapshots/lambda_function.py | RATING_CAP_SEASON_START = "YYYY-MM-DD 00:00:00+00" |
+| Bot scripts/recalculate_daily_stats.py | RATING_CAP_SEASON_START = "YYYY-MM-DD 00:00:00+00" |
+| Website utils/calculatePlacements.ts | RATING_CAP_SEASON_START_MS = Date.UTC(YEAR, MONTH_MINUS_ONE, DAY) |
+
+JavaScript months are zero-based; Python months are one-based. Update adjacent
+comments too. Keep cap parameters at 8500 initially, +50 per full day, maximum
+12500 unless the rating model itself changes. The cap limits estimated opponent
+average rating, not the player's actual rating. Do not edit test fixture dates:
+tests derive them from the configured anchor and control fallback time.
+
+Changing the single anchor changes how all retained snapshots are interpreted.
+This procedure assumes a fresh season with old data backed up and cleared. Retaining
+multiple seasons requires season-aware lookup instead of overwriting one anchor.
+
+## 3. Verify and deploy the coordinated change
 
 ```bash
+# Bot repository
+python3 -m unittest discover -s tests -p 'test_dynamic_rating_cap.py' -v
+
+# Website repository
+npm run test:stats
+npm run lint
+```
+
+Run npm run build if website TypeScript, data shapes, or server/client boundaries
+changed. Review the diff, including all four dates. Commit/push only when requested.
+
+When deployment is authorized, redeploy/restart the running Twitch/Discord bot to
+load config.py, deploy the website, and rebuild/deploy the Lambda stack:
+
+```bash
+cd lambda-functions
 sam build
-sam deploy
+./deploy.sh
 ```
 
-## 4. Clear Data from These Tables
+Verify the deployed handler's actual season ID and environment agree with the
+intended target. The snapshot Lambda installs the timestamp-aware SQL placement
+function on its next successful write. Confirm it uses the new anchor.
+Do not proceed to clearing data if deployment failed or still uses the old season.
+Coordinate ingestion during the cutover so no in-flight old-season writer can
+repopulate cleared tables; inspect and pause/drain scheduled writers if needed.
 
-After confirming the exports are complete, run the following commands to truncate the tables:
+## 4. Back up and clear only the verified season tables
 
-```sql
-TRUNCATE TABLE public.leaderboard_snapshots;
-TRUNCATE TABLE public.current_leaderboard;
-TRUNCATE TABLE public.daily_leaderboard_stats;
+Only clear data when the operator explicitly requests the reset. Immediately
+before clearing, export and verify all three tables:
+
+- public.daily_leaderboard_stats
+- public.leaderboard_snapshots
+- public.milestone_tracking
+
+Do not add current_leaderboard, players, season-suffixed tables, or unrelated
+content tables to this reset without checking their ownership and intended scope.
+Do not run scripts/handle_season_transition.py; it is legacy DynamoDB logic.
+Never put database passwords in commands, documentation, or shell history.
+
+On Jim's machine, use the season-reset skill's allowlisted helper:
+
+```bash
+export SUPABASE_DB_URL='postgresql://postgres@db.<project-ref>.supabase.co:5432/postgres?sslmode=require'
+python3 /Users/jimliu/.codex/skills/season-reset/scripts/reset_supabase_season.py \
+  --db-url "$SUPABASE_DB_URL" \
+  --output-dir './backups/season-reset-<UTC-timestamp>'
 ```
+
+Use the password prompt in a visible terminal. Verify the exported CSVs and table
+counts, then use the same directory for the explicitly authorized reset:
+
+```bash
+python3 /Users/jimliu/.codex/skills/season-reset/scripts/reset_supabase_season.py \
+  --db-url "$SUPABASE_DB_URL" \
+  --output-dir './backups/season-reset-<UTC-timestamp>' \
+  --truncate
+```
+
+The helper validates backups, asks for RESET SEASON, and truncates the three tables
+with RESTART IDENTITY in one transaction. If the helper is unavailable, obtain and
+review an equivalent backup-and-transaction procedure before proceeding.
+
+## 5. Verify fresh ingestion
+
+Verify empty tables before resuming writers, then confirm the first new-season
+snapshots, daily rows, and milestones. Check the cap at the anchor (8500), day one
+(8550), and day 80 (12500). Compare a matching rating change and timestamp in the
+bot and website. Allow the website's five-minute leaderboard cache to expire.
+
+A fresh season does not need scripts/recalculate_daily_stats.py run against old
+averages. Keep its anchor synchronized for future maintenance; running it also
+replaces the shared SQL function, even in its current dry-run mode.
+
+Report the final season ID, all four UTC anchors, tests, deployment status, backup
+location, and fresh-ingestion checks. Distinguish completed actions from prepared steps.
