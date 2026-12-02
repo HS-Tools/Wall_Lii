@@ -25,7 +25,7 @@ Parameters:
   CurrentSeason:
     Type: String
     Description: Hearthstone BG leaderboard season id (API seasonId)
-    Default: "19"
+    Default: "20"
 
   TwitchLiveCheckClientId:
     Type: String

@@ -34,9 +34,16 @@ PGPASSWORD="YOUR_PASSWORD" psql \
 
 ## 2. Update Season
 
-Update all hardcoded references to the current season number (e.g., `16`) and increment it to the new season (`17`):
+Increment the current season by one in each active configuration location:
 
-- Check and update in **3 locations** (typically in your config or codebase).
+- `config.py`: `SEASON` fallback.
+- `lambda-functions/template.yaml`: `CurrentSeason` default.
+- Both leaderboard Lambda `lambda_function.py` files: `CURRENT_SEASON`.
+- `scripts/current_leaderboard_write.py`: `CURRENT_SEASON` and season-specific table names.
+- `scripts/populate_test_data.py`: `CURRENT_SEASON` fallback.
+- Any `CURRENT_SEASON` environment overrides, including `.env` when present.
+
+Scripts importing `config.SEASON` pick up the new default automatically.
 
 ## 3. Rebuild and Deploy Lambda Functions
 
