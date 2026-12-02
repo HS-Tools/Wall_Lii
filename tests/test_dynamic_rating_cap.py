@@ -19,7 +19,8 @@ from utils.placement_utils import (  # noqa: E402
     get_rating_cap,
 )
 
-START = datetime(2026, 8, 5, 0, 0, tzinfo=timezone.utc)
+# All fixtures follow the configured anchor; rollover needs no test date edits.
+START = pu.RATING_CAP_SEASON_START
 
 
 class RatingCapTests(unittest.TestCase):
@@ -54,15 +55,16 @@ class RatingCapTests(unittest.TestCase):
         self.assertEqual(get_rating_cap(START - timedelta(seconds=1)), 8500)
 
     def test_naive_datetime_is_treated_as_utc(self):
-        self.assertEqual(get_rating_cap(datetime(2026, 8, 6)), 8550)
+        self.assertEqual(get_rating_cap((START + timedelta(days=1)).replace(tzinfo=None)), 8550)
 
     def test_non_utc_timezone_is_converted(self):
         stockholm = timezone(timedelta(hours=2))
-        # 2026-08-06 01:00 +02:00 == 2026-08-05 23:00 UTC -> still day 0
-        self.assertEqual(get_rating_cap(datetime(2026, 8, 6, 1, tzinfo=stockholm)), 8500)
+        # An offset representation just before day one still uses the day-zero cap.
+        observed_at = (START + timedelta(hours=23)).astimezone(stockholm)
+        self.assertEqual(get_rating_cap(observed_at), 8500)
 
     def test_iso_string(self):
-        self.assertEqual(get_rating_cap("2026-08-07T00:00:00Z"), 8600)
+        self.assertEqual(get_rating_cap((START + timedelta(days=2)).isoformat().replace("+00:00", "Z")), 8600)
 
     def test_missing_or_invalid_falls_back_to_now(self):
         fixed_now = START + timedelta(days=10)
@@ -79,12 +81,12 @@ class RatingCapTests(unittest.TestCase):
 
 class EstimatePlacementTests(unittest.TestCase):
     def test_cap_changes_result_over_time(self):
-        # Large gain: avg_opp for good placements exceeds an early low cap,
-        # so the chosen placement differs from late-season (high cap).
-        early = estimate_placement(8400, 8600, START)
-        late = estimate_placement(8400, 8600, START + timedelta(days=80))
-        self.assertIn("placement", early)
-        self.assertIn("placement", late)
+        # The same unchanged rating implies different placements under early
+        # and fully grown caps.
+        early = estimate_placement(9000, 9000, START)
+        late = estimate_placement(9000, 9000, START + timedelta(days=80))
+        self.assertEqual(early["placement"], 4)
+        self.assertEqual(late["placement"], 4.5)
 
     def test_old_signature_still_works(self):
         result = estimate_placement(8000, 8100)
