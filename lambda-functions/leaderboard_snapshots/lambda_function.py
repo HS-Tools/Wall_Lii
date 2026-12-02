@@ -22,7 +22,7 @@ DAILY_LEADERBOARD_STATS = "daily_leaderboard_stats"
 PLAYERS_TABLE = "players"
 
 # Dynamic rating cap for estimate_placement (keep synced with config.py) (Brugdar)
-RATING_CAP_SEASON_START = "2026-08-05 00:00:00+00"  # UTC (Brugdar)
+RATING_CAP_SEASON_START = "2026-12-02 00:00:00+00"  # UTC (Brugdar)
 RATING_CAP_START = 8500
 RATING_CAP_STEP_PER_DAY = 50
 RATING_CAP_MAX = 12500

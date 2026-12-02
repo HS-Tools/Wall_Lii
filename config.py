@@ -20,7 +20,7 @@ NORMALIZED_TABLES = {
 }
 
 # Rating cap configurations (Brugdar)
-RATING_CAP_SEASON_START = datetime(2026, 8, 5, 0, 0, tzinfo=timezone.utc)
+RATING_CAP_SEASON_START = datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc)
 RATING_CAP_START = 8500
 RATING_CAP_STEP_PER_DAY = 50
 RATING_CAP_MAX = 12500
