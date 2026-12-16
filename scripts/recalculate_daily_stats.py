@@ -32,6 +32,7 @@ PLAYERS_TABLE = "players"
 # Dynamic rating cap for estimate_placement (keep in sync with config.py) (Brugdar)
 RATING_CAP_SEASON_START = "2026-12-02 00:00:00+00"  # UTC (Brugdar)
 RATING_CAP_START = 8500
+RATING_CAP_REGIONAL_START = 11000
 RATING_CAP_STEP_PER_DAY = 50
 RATING_CAP_MAX = 12500
 
@@ -114,7 +115,8 @@ def ensure_dynamic_estimate_placement_function(cursor):
         CREATE OR REPLACE FUNCTION estimate_placement(
             start_rating NUMERIC,
             end_rating NUMERIC,
-            observed_at TIMESTAMPTZ
+            observed_at TIMESTAMPTZ,
+            observed_region TEXT
         )
         RETURNS NUMERIC
         LANGUAGE plpgsql
@@ -137,7 +139,11 @@ def ensure_dynamic_estimate_placement_function(cursor):
             -- Missing time will fall back to now(). (Brugdar)
             rating_cap := LEAST(
                 {RATING_CAP_MAX},
-                {RATING_CAP_START} + {RATING_CAP_STEP_PER_DAY} * GREATEST(
+                CASE
+                    WHEN UPPER(observed_region) IN ('EU', 'AP', 'CN')
+                        THEN {RATING_CAP_REGIONAL_START}
+                    ELSE {RATING_CAP_START}
+                END + {RATING_CAP_STEP_PER_DAY} * GREATEST(
                     0,
                     FLOOR(
                         EXTRACT(EPOCH FROM (
@@ -260,7 +266,7 @@ def recalculate_averages_batch(
                 day_start_pt,
                 prev_rating,
                 rating,
-                estimate_placement(prev_rating, rating, snapshot_time) AS placement,
+                estimate_placement(prev_rating, rating, snapshot_time, region::text) AS placement,
                 -- Calculate week_start for each rating change
                 day_start_pt - EXTRACT(DOW FROM day_start_pt)::integer 
                     + CASE WHEN EXTRACT(DOW FROM day_start_pt) = 0 THEN -6 ELSE 1 END AS week_start
@@ -370,7 +376,7 @@ def recalculate_averages_batch(
                     day_start_pt,
                     prev_rating,
                     rating,
-                    estimate_placement(prev_rating, rating, snapshot_time) AS placement,
+                    estimate_placement(prev_rating, rating, snapshot_time, region::text) AS placement,
                     day_start_pt - EXTRACT(DOW FROM day_start_pt)::integer 
                         + CASE WHEN EXTRACT(DOW FROM day_start_pt) = 0 THEN -6 ELSE 1 END AS week_start
                 FROM all_snapshots
