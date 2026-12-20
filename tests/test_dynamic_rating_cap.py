@@ -110,6 +110,43 @@ class EstimatePlacementTests(unittest.TestCase):
         self.assertIn("placement", result)
         self.assertIn("delta", result)
 
+    def test_duo_placement_fixtures(self):
+        self.assertEqual(
+            estimate_placement(16500, 16540, START + timedelta(days=80), "EU", "1")[
+                "placement"
+            ],
+            1,
+        )
+        self.assertEqual(
+            estimate_placement(24000, 23963, START + timedelta(days=80), "EU", "1")[
+                "placement"
+            ],
+            2,
+        )
+        self.assertEqual(
+            estimate_placement(10000, 9980, START + timedelta(days=80), "EU", "1")[
+                "placement"
+            ],
+            3,
+        )
+        self.assertEqual(
+            estimate_placement(25500, 25510, START + timedelta(days=80), "EU", "1")[
+                "placement"
+            ],
+            1,
+        )
+
+    def test_duo_first_place_requires_at_least_ten_rating_gain(self):
+        observed_at = START + timedelta(days=80)
+        self.assertEqual(
+            estimate_placement(20000, 20009, observed_at, "EU", "1")["placement"],
+            2,
+        )
+        self.assertEqual(
+            estimate_placement(20000, 20010, observed_at, "EU", "1")["placement"],
+            1,
+        )
+
 
 class CalculatePlacementsTests(unittest.TestCase):
     def test_uses_ending_snapshot_timestamp(self):
@@ -151,6 +188,15 @@ class CalculatePlacementsTests(unittest.TestCase):
         placements = calculate_placements(ratings, region="NA")
         average = calculate_average_placement(ratings, region="NA")
         self.assertAlmostEqual(average, sum(placements[8:]) / len(placements[8:]))
+
+    def test_duo_calibration_uses_lower_big_gain_threshold(self):
+        ratings = [10000, 10110] + list(range(10111, 10121))
+        placements = list(range(len(ratings) - 1))
+        with mock.patch.object(pu, "calculate_placements", return_value=placements):
+            solo_average = calculate_average_placement(ratings, game_mode="0")
+            duo_average = calculate_average_placement(ratings, game_mode="1")
+        self.assertEqual(solo_average, 5)
+        self.assertEqual(duo_average, 9)
 
     def test_average_placement_ignores_zero_changes(self):
         ratings = [8000, 8000, 8050, 8050, 8100]
