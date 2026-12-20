@@ -10,6 +10,9 @@ from config import (
     RATING_CAP_SEASON_START,
     RATING_CAP_START,
     RATING_CAP_STEP_PER_DAY,
+    RATING_CAP_DUO,
+    PLACEMENT_CALIBRATION_BIG_GAIN_DUO,
+    PLACEMENT_CALIBRATION_BIG_GAIN_SOLO,
 )
 
 
@@ -53,7 +56,7 @@ def get_rating_cap(timestamp=None, region=None) -> int:
 
 
 def estimate_placement(
-    start: float, end: float, timestamp=None, region=None
+    start: float, end: float, timestamp=None, region=None, game_mode="0"
 ) -> dict:
     """
     Estimate most likely placement given start and end MMR.
@@ -62,15 +65,22 @@ def estimate_placement(
         start: Starting MMR value
         end: Ending MMR value
         timestamp: Optional time the rating was observed - default: current UTC time. (Brugdar)
+        game_mode: "0" for solo or "1" for duo
 
     Returns:
         Dictionary with 'placement' (number) and 'delta' (number) keys
     """
     gain = end - start
     rating_cap = get_rating_cap(timestamp, region)
+    if game_mode == "1":
+        rating_cap = max(rating_cap, RATING_CAP_DUO)
 
     # Possible placements
-    placements = [1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8]
+    placements = (
+        ([2, 3, 3.5, 4] if gain < 10 else [1, 2, 3, 3.5, 4])
+        if game_mode == "1"
+        else [1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8]
+    )
 
     # Calculate dexAvg - matches PostgreSQL function exactly
     if start < 8200:
@@ -84,7 +94,10 @@ def estimate_placement(
 
     for p in placements:
         # avgOpp-formula
-        avg_opp = start - 148.1181435 * (100 - ((p - 1) * (200.0 / 7.0) + gain))
+        placement_factor = 2 * p - 1.5 if game_mode == "1" else p - 1
+        avg_opp = start - 148.1181435 * (
+            100 - (placement_factor * (200.0 / 7.0) + gain)
+        )
         if avg_opp > rating_cap:
             continue
 
@@ -101,6 +114,7 @@ def calculate_placements(
     ratings: List[float],
     timestamps: Optional[Sequence] = None,
     region: Optional[str] = None,
+    game_mode: str = "0",
 ) -> List[float]:
     """
     Calculate placements for an array of ratings.
@@ -108,6 +122,7 @@ def calculate_placements(
     Args:
         ratings: Array of rating values in chronological order
         timestamps: Optional snapshot times, one per rating - default: current UTC time. (Brugdar)
+        game_mode: "0" for solo or "1" for duo
 
     Returns:
         Array of placements (X ratings returns X-1 placements)
@@ -123,24 +138,29 @@ def calculate_placements(
         end = ratings[i + 1]
         # The snapshot that ends the change decides the rating cap (Brugdar)
         ts = timestamps[i + 1] if use_timestamps else None 
-        result = estimate_placement(start, end, ts, region)
+        result = estimate_placement(start, end, ts, region, game_mode)
         placements.append(result["placement"])
 
     return placements
 
 
 def _calibrated_placements(
-    ratings: List[float], placements: List[float]
+    ratings: List[float], placements: List[float], game_mode: str = "0"
 ) -> List[float]:
     rating_changes = [
         (i, ratings[i + 1] - ratings[i])
         for i in range(len(ratings) - 1)
         if ratings[i + 1] != ratings[i]
     ]
+    big_gain = (
+        PLACEMENT_CALIBRATION_BIG_GAIN_DUO
+        if game_mode == "1"
+        else PLACEMENT_CALIBRATION_BIG_GAIN_SOLO
+    )
     increases = [
         position
         for position, (_, change) in enumerate(rating_changes)
-        if change >= 125
+        if change >= big_gain
     ]
     if not increases:
         start_position = 0
@@ -157,6 +177,7 @@ def calculate_average_placement(
     ratings: List[float],
     timestamps: Optional[Sequence] = None,
     region: Optional[str] = None,
+    game_mode: str = "0",
 ) -> float:
     """
     Calculate the average placement from an array of ratings.
@@ -164,12 +185,13 @@ def calculate_average_placement(
     Args:
         ratings: Array of rating values in chronological order
         timestamps: Optional snapshot times, one per rating - default: current UTC time. (Brugdar)
+        game_mode: "0" for solo or "1" for duo
 
     Returns:
         Average placement (returns NaN if fewer than 2 ratings)
     """
     placements = _calibrated_placements(
-        ratings, calculate_placements(ratings, timestamps, region)
+        ratings, calculate_placements(ratings, timestamps, region, game_mode), game_mode
     )
 
     if len(placements) == 0:
@@ -183,6 +205,7 @@ def calculate_placements_with_average(
     precision: int = 2,
     timestamps: Optional[Sequence] = None,
     region: Optional[str] = None,
+    game_mode: str = "0",
 ) -> dict:
     """
     Calculate both placements array and average placement.
@@ -192,12 +215,13 @@ def calculate_placements_with_average(
         ratings: Array of rating values in chronological order
         precision: Number of decimal places for average rounding (default: 2)
         timestamps: Optional snapshot times, one per rating - default: current UTC time. (Brugdar)
+        game_mode: "0" for solo or "1" for duo
 
     Returns:
         Dictionary with 'placements' (list) and 'average' (float) keys
     """
-    placements = calculate_placements(ratings, timestamps, region)
-    calibrated_placements = _calibrated_placements(ratings, placements)
+    placements = calculate_placements(ratings, timestamps, region, game_mode)
+    calibrated_placements = _calibrated_placements(ratings, placements, game_mode)
 
     if len(calibrated_placements) == 0:
         average = float("nan")

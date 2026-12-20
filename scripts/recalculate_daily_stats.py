@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Recalculate day_avg and weekly_avg in daily_leaderboard_stats table
-using the updated estimate_placement function (with 12500 threshold) and data from leaderboard_snapshots.
+using the mode-aware estimate_placement function and data from leaderboard_snapshots.
 
 This script processes all rows in daily_leaderboard_stats and recalculates:
 - day_avg: Average placement for rating changes within each day (PT timezone)
@@ -35,6 +35,7 @@ RATING_CAP_START = 8500
 RATING_CAP_REGIONAL_START = 11000
 RATING_CAP_STEP_PER_DAY = 50
 RATING_CAP_MAX = 12500
+RATING_CAP_DUO = 15000
 
 
 def get_player_id(cursor, player_name):
@@ -54,7 +55,7 @@ def get_player_id(cursor, player_name):
 
 
 def ensure_estimate_placement_function(cursor):
-    """Create or replace the estimate_placement PostgreSQL function with 10000 threshold."""
+    """Create or replace the legacy estimate_placement PostgreSQL function."""
     cursor.execute(
         """
         CREATE OR REPLACE FUNCTION estimate_placement(start_rating NUMERIC, end_rating NUMERIC)
@@ -87,7 +88,7 @@ def ensure_estimate_placement_function(cursor):
                 -- avgOpp-formula
                 avg_opp := start_rating - 148.1181435 * (100 - ((p - 1) * (200.0 / 7.0) + gain));
                 
-                -- Skip placements where avg_opp > 10000
+                -- Skip placements where avg_opp > 12500
                 IF avg_opp > 12500 THEN
                     CONTINUE;
                 END IF;
@@ -105,18 +106,26 @@ def ensure_estimate_placement_function(cursor):
         $$;
         """
     )
-    print("✓ estimate_placement function created/updated with 10000 threshold")
+    print("estimate_placement function created/updated with 12500 threshold")
 
 
 def ensure_dynamic_estimate_placement_function(cursor):
     """Create or replace the timestamp-aware estimate_placement function. (Brugdar)"""
+    cursor.execute(
+        """
+        DROP FUNCTION IF EXISTS estimate_placement(
+            NUMERIC, NUMERIC, TIMESTAMPTZ, TEXT
+        )
+        """
+    )
     cursor.execute(
         f"""
         CREATE OR REPLACE FUNCTION estimate_placement(
             start_rating NUMERIC,
             end_rating NUMERIC,
             observed_at TIMESTAMPTZ,
-            observed_region TEXT
+            observed_region TEXT,
+            observed_game_mode TEXT DEFAULT '0'
         )
         RETURNS NUMERIC
         LANGUAGE plpgsql
@@ -126,14 +135,24 @@ def ensure_dynamic_estimate_placement_function(cursor):
             gain NUMERIC;
             dex_avg NUMERIC;
             rating_cap NUMERIC;
-            placements NUMERIC[] := ARRAY[1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8];
+            placements NUMERIC[];
             p NUMERIC;
+            placement_factor NUMERIC;
             avg_opp NUMERIC;
             delta NUMERIC;
             best_placement NUMERIC := 1;
             best_delta NUMERIC := 'Infinity'::NUMERIC;
         BEGIN
             gain := end_rating - start_rating;
+            IF observed_game_mode = '1' THEN
+                IF gain < 10 THEN
+                    placements := ARRAY[2, 3, 3.5, 4];
+                ELSE
+                    placements := ARRAY[1, 2, 3, 3.5, 4];
+                END IF;
+            ELSE
+                placements := ARRAY[1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8];
+            END IF;
 
             -- Dynamic rating cap: grows in whole steps per full day since season start. (Brugdar)
             -- Missing time will fall back to now(). (Brugdar)
@@ -153,6 +172,10 @@ def ensure_dynamic_estimate_placement_function(cursor):
                     )
                 )
             );
+            IF observed_game_mode = '1' THEN
+                rating_cap := GREATEST(rating_cap, {RATING_CAP_DUO});
+            END IF;
+            best_placement := placements[1];
 
             -- Calculate dexAvg
             IF start_rating < 8200 THEN
@@ -165,7 +188,12 @@ def ensure_dynamic_estimate_placement_function(cursor):
             FOREACH p IN ARRAY placements
             LOOP
                 -- avgOpp-formula
-                avg_opp := start_rating - 148.1181435 * (100 - ((p - 1) * (200.0 / 7.0) + gain));
+                IF observed_game_mode = '1' THEN
+                    placement_factor := 2 * p - 1.5;
+                ELSE
+                    placement_factor := p - 1;
+                END IF;
+                avg_opp := start_rating - 148.1181435 * (100 - (placement_factor * (200.0 / 7.0) + gain));
 
                 -- Skip placements where avg_opp > dynamic rating cap
                 IF avg_opp > rating_cap THEN
@@ -185,7 +213,7 @@ def ensure_dynamic_estimate_placement_function(cursor):
         $$;
         """
     )
-    print("✓ estimate_placement (3-argument, dynamic rating cap) created/updated")
+    print("✓ estimate_placement (5-argument, dynamic rating cap) created/updated")
 
 
 def recalculate_averages_batch(
@@ -266,7 +294,7 @@ def recalculate_averages_batch(
                 day_start_pt,
                 prev_rating,
                 rating,
-                estimate_placement(prev_rating, rating, snapshot_time, region::text) AS placement,
+                estimate_placement(prev_rating, rating, snapshot_time, region::text, game_mode::text) AS placement,
                 -- Calculate week_start for each rating change
                 day_start_pt - EXTRACT(DOW FROM day_start_pt)::integer 
                     + CASE WHEN EXTRACT(DOW FROM day_start_pt) = 0 THEN -6 ELSE 1 END AS week_start
@@ -376,7 +404,7 @@ def recalculate_averages_batch(
                     day_start_pt,
                     prev_rating,
                     rating,
-                    estimate_placement(prev_rating, rating, snapshot_time, region::text) AS placement,
+                    estimate_placement(prev_rating, rating, snapshot_time, region::text, game_mode::text) AS placement,
                     day_start_pt - EXTRACT(DOW FROM day_start_pt)::integer 
                         + CASE WHEN EXTRACT(DOW FROM day_start_pt) = 0 THEN -6 ELSE 1 END AS week_start
                 FROM all_snapshots
@@ -565,10 +593,11 @@ def main():
             timeout_cursor.execute("SET statement_timeout = '30min'")
         cursor = conn.cursor(cursor_factory=DictCursor)
 
-        # Ensure estimate_placement function exists with 10000 threshold
+        # Ensure estimate_placement functions exist with the configured caps
         ensure_estimate_placement_function(cursor)
         ensure_dynamic_estimate_placement_function(cursor)
-        conn.commit()
+        if not DRY_RUN:
+            conn.commit()
 
         # Handle test configuration
         player_id = None
@@ -598,6 +627,8 @@ def main():
             region=region,
             game_mode=game_mode,
         )
+        if DRY_RUN:
+            conn.rollback()
 
         print("\n" + "=" * 60)
         if DRY_RUN:

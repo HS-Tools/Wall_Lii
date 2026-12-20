@@ -27,6 +27,7 @@ RATING_CAP_START = 8500
 RATING_CAP_REGIONAL_START = 11000
 RATING_CAP_STEP_PER_DAY = 50
 RATING_CAP_MAX = 12500
+RATING_CAP_DUO = 15000
 
 # Configs
 REGIONS = ["US", "EU", "AP"]
@@ -351,12 +352,20 @@ def write_to_postgres(players):
 
                 # Create the timestamp-aware version of estimate_placement. (Brugdar)
                 cur.execute(
+                    """
+                    DROP FUNCTION IF EXISTS estimate_placement(
+                        NUMERIC, NUMERIC, TIMESTAMPTZ, TEXT
+                    )
+                    """
+                )
+                cur.execute(
                     f"""
                     CREATE OR REPLACE FUNCTION estimate_placement(
                         start_rating NUMERIC,
                         end_rating NUMERIC,
                         observed_at TIMESTAMPTZ,
-                        observed_region TEXT
+                        observed_region TEXT,
+                        observed_game_mode TEXT DEFAULT '0'
                     )
                     RETURNS NUMERIC
                     LANGUAGE plpgsql
@@ -366,14 +375,24 @@ def write_to_postgres(players):
                         gain NUMERIC;
                         dex_avg NUMERIC;
                         rating_cap NUMERIC;
-                        placements NUMERIC[] := ARRAY[1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8];
+                        placements NUMERIC[];
                         p NUMERIC;
+                        placement_factor NUMERIC;
                         avg_opp NUMERIC;
                         delta NUMERIC;
                         best_placement NUMERIC := 1;
                         best_delta NUMERIC := 'Infinity'::NUMERIC;
                     BEGIN
                         gain := end_rating - start_rating;
+                        IF observed_game_mode = '1' THEN
+                            IF gain < 10 THEN
+                                placements := ARRAY[2, 3, 3.5, 4];
+                            ELSE
+                                placements := ARRAY[1, 2, 3, 3.5, 4];
+                            END IF;
+                        ELSE
+                            placements := ARRAY[1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8];
+                        END IF;
 
                         -- Dynamic rating cap: grows in whole steps per full day since season start. (Brugdar)
                         -- Missing time will fall back to now(). (Brugdar)
@@ -393,6 +412,10 @@ def write_to_postgres(players):
                                 )
                             )
                         );
+                        IF observed_game_mode = '1' THEN
+                            rating_cap := GREATEST(rating_cap, {RATING_CAP_DUO});
+                        END IF;
+                        best_placement := placements[1];
 
                         -- Calculate dexAvg
                         IF start_rating < 8200 THEN
@@ -405,7 +428,12 @@ def write_to_postgres(players):
                         FOREACH p IN ARRAY placements
                         LOOP
                             -- avgOpp-formula
-                            avg_opp := start_rating - 148.1181435 * (100 - ((p - 1) * (200.0 / 7.0) + gain));
+                            IF observed_game_mode = '1' THEN
+                                placement_factor := 2 * p - 1.5;
+                            ELSE
+                                placement_factor := p - 1;
+                            END IF;
+                            avg_opp := start_rating - 148.1181435 * (100 - (placement_factor * (200.0 / 7.0) + gain));
 
                             -- Skip placements where avg_opp > dynamic rating cap
                             IF avg_opp > rating_cap THEN
@@ -558,7 +586,7 @@ def write_to_postgres(players):
                           -- Day avg: incremental weighted average
                           CASE 
                             WHEN p.prev_rating IS NOT NULL AND p.prev_rating IS DISTINCT FROM t.rating THEN
-                              estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text)
+                              estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text, t.game_mode::text)
                             ELSE NULL
                           END AS day_avg,
                           -- Weekly avg: incremental weighted average (reset on Monday, otherwise continue from yesterday)
@@ -568,10 +596,10 @@ def write_to_postgres(players):
                               CASE
                                 -- Monday or no previous weekly data: start fresh with today's placement
                                 WHEN %s OR p.prev_weekly_games IS NULL OR p.prev_weekly_games = 0 OR p.prev_weekly_avg IS NULL THEN
-                                  estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text)
+                                  estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text, t.game_mode::text)
                                 -- Continue from previous week: weighted average
                                 ELSE
-                                  (p.prev_weekly_avg * p.prev_weekly_games + estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text))
+                                  (p.prev_weekly_avg * p.prev_weekly_games + estimate_placement(p.prev_rating, t.rating, t.updated_at, t.region::text, t.game_mode::text))
                                   / (p.prev_weekly_games + 1.0)
                               END
                             -- No rating change today: carry forward yesterday's weekly_avg (if exists)
@@ -600,10 +628,10 @@ def write_to_postgres(players):
                               -- Incremental weighted average for day_avg
                               CASE
                                 WHEN {DAILY_LEADERBOARD_STATS}.games_played = 0 OR {DAILY_LEADERBOARD_STATS}.day_avg IS NULL THEN
-                                  estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text)
+                                  estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text, EXCLUDED.game_mode::text)
                                 ELSE
                                   ({DAILY_LEADERBOARD_STATS}.day_avg * {DAILY_LEADERBOARD_STATS}.games_played 
-                                   + estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text))
+                                   + estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text, EXCLUDED.game_mode::text))
                                   / ({DAILY_LEADERBOARD_STATS}.games_played + 1.0)
                               END
                             ELSE {DAILY_LEADERBOARD_STATS}.day_avg
@@ -614,11 +642,11 @@ def write_to_postgres(players):
                               CASE
                                 -- First game of week: start fresh (weekly_games_played = 0 means no games yet this week)
                                 WHEN {DAILY_LEADERBOARD_STATS}.weekly_games_played = 0 OR {DAILY_LEADERBOARD_STATS}.weekly_avg IS NULL THEN
-                                  estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text)
+                                  estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text, EXCLUDED.game_mode::text)
                                 -- Continue incremental update: weighted average
                                 ELSE
                                   ({DAILY_LEADERBOARD_STATS}.weekly_avg * {DAILY_LEADERBOARD_STATS}.weekly_games_played 
-                                   + estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text))
+                                   + estimate_placement({DAILY_LEADERBOARD_STATS}.rating, EXCLUDED.rating, EXCLUDED.updated_at, EXCLUDED.region::text, EXCLUDED.game_mode::text))
                                   / ({DAILY_LEADERBOARD_STATS}.weekly_games_played + 1.0)
                               END
                             -- No rating change: keep existing weekly_avg
