@@ -27,6 +27,18 @@ class RatingCapTests(unittest.TestCase):
     def test_cap_at_season_start(self):
         self.assertEqual(get_rating_cap(START), 8500)
 
+    def test_region_caps_on_december_four(self):
+        observed_at = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        for region in ("EU", "AP", "CN"):
+            with self.subTest(region=region):
+                self.assertEqual(get_rating_cap(START, region), 11000)
+                self.assertEqual(get_rating_cap(START + timedelta(days=30), region), 12500)
+        self.assertEqual(get_rating_cap(observed_at, "NA"), 8600)
+        for region in ("EU", "AP", "CN"):
+            with self.subTest(region=region):
+                self.assertEqual(get_rating_cap(observed_at, region), 11100)
+        self.assertEqual(get_rating_cap(observed_at, "unknown"), 8600)
+
     def test_cap_after_12_hours(self):
         self.assertEqual(get_rating_cap(START + timedelta(hours=12)), 8500)
 
@@ -80,6 +92,11 @@ class RatingCapTests(unittest.TestCase):
 
 
 class EstimatePlacementTests(unittest.TestCase):
+    def test_reported_na_rating_change_estimates_first_place(self):
+        observed_at = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        result = estimate_placement(10460, 10534, observed_at, "NA")
+        self.assertEqual(result["placement"], 1)
+
     def test_cap_changes_result_over_time(self):
         # The same unchanged rating implies different placements under early
         # and fully grown caps.
@@ -128,6 +145,37 @@ class CalculatePlacementsTests(unittest.TestCase):
         self.assertEqual(len(result["placements"]), 2)
         avg = calculate_average_placement(ratings, ts)
         self.assertAlmostEqual(avg, sum(result["placements"]) / 2, places=2)
+
+    def test_average_placement_uses_calibration_start(self):
+        ratings = [8000, 8125] + [8125 + i for i in range(1, 11)]
+        placements = calculate_placements(ratings, region="NA")
+        average = calculate_average_placement(ratings, region="NA")
+        self.assertAlmostEqual(average, sum(placements[8:]) / len(placements[8:]))
+
+    def test_average_placement_ignores_zero_changes(self):
+        ratings = [8000, 8000, 8050, 8050, 8100]
+        placements = calculate_placements(ratings, region="NA")
+        average = calculate_average_placement(ratings, region="NA")
+        self.assertAlmostEqual(average, (placements[1] + placements[3]) / 2)
+
+    def test_calibration_counts_only_nonzero_rating_changes(self):
+        ratings = [8000, 8125]
+        for i in range(8):
+            ratings.extend((ratings[-1] + 1, ratings[-1] + 1))
+        placements = list(range(len(ratings) - 1))
+        with mock.patch.object(pu, "calculate_placements", return_value=placements):
+            average = calculate_average_placement(ratings)
+        self.assertEqual(average, placements[-2])
+
+    def test_calibration_uses_second_most_recent_large_increase(self):
+        ratings = [8000, 8125]
+        ratings.extend(ratings[-1] + i for i in range(1, 9))
+        ratings.append(ratings[-1] + 125)
+        ratings.append(ratings[-1] + 1)
+        placements = list(range(len(ratings) - 1))
+        with mock.patch.object(pu, "calculate_placements", return_value=placements):
+            average = calculate_average_placement(ratings)
+        self.assertEqual(average, sum(placements[8:]) / len(placements[8:]))
 
 
 if __name__ == "__main__":

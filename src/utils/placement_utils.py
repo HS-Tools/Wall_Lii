@@ -6,6 +6,7 @@ import math
 
 from config import (
     RATING_CAP_MAX,
+    RATING_CAP_REGIONAL_START,
     RATING_CAP_SEASON_START,
     RATING_CAP_START,
     RATING_CAP_STEP_PER_DAY,
@@ -32,7 +33,7 @@ def _to_utc(timestamp) -> datetime:
     return timestamp.astimezone(timezone.utc)
 
 
-def get_rating_cap(timestamp=None) -> int:
+def get_rating_cap(timestamp=None, region=None) -> int:
     """
     Dynamic rating cap. Grows in whole steps per full day.
 
@@ -43,10 +44,17 @@ def get_rating_cap(timestamp=None) -> int:
         The rating cap (int) at that time. (Brugdar)
     """
     days = max(0, (_to_utc(timestamp) - RATING_CAP_SEASON_START).days)
-    return min(RATING_CAP_MAX, RATING_CAP_START + RATING_CAP_STEP_PER_DAY * days)
+    regional_start = (
+        RATING_CAP_REGIONAL_START
+        if isinstance(region, str) and region.upper() in {"EU", "AP", "CN"}
+        else RATING_CAP_START
+    )
+    return min(RATING_CAP_MAX, regional_start + RATING_CAP_STEP_PER_DAY * days)
 
 
-def estimate_placement(start: float, end: float, timestamp=None) -> dict:
+def estimate_placement(
+    start: float, end: float, timestamp=None, region=None
+) -> dict:
     """
     Estimate most likely placement given start and end MMR.
 
@@ -59,7 +67,7 @@ def estimate_placement(start: float, end: float, timestamp=None) -> dict:
         Dictionary with 'placement' (number) and 'delta' (number) keys
     """
     gain = end - start
-    rating_cap = get_rating_cap(timestamp)
+    rating_cap = get_rating_cap(timestamp, region)
 
     # Possible placements
     placements = [1, 2, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8]
@@ -90,7 +98,9 @@ def estimate_placement(start: float, end: float, timestamp=None) -> dict:
 
 
 def calculate_placements(
-    ratings: List[float], timestamps: Optional[Sequence] = None
+    ratings: List[float],
+    timestamps: Optional[Sequence] = None,
+    region: Optional[str] = None,
 ) -> List[float]:
     """
     Calculate placements for an array of ratings.
@@ -113,14 +123,40 @@ def calculate_placements(
         end = ratings[i + 1]
         # The snapshot that ends the change decides the rating cap (Brugdar)
         ts = timestamps[i + 1] if use_timestamps else None 
-        result = estimate_placement(start, end, ts)
+        result = estimate_placement(start, end, ts, region)
         placements.append(result["placement"])
 
     return placements
 
 
+def _calibrated_placements(
+    ratings: List[float], placements: List[float]
+) -> List[float]:
+    rating_changes = [
+        (i, ratings[i + 1] - ratings[i])
+        for i in range(len(ratings) - 1)
+        if ratings[i + 1] != ratings[i]
+    ]
+    increases = [
+        position
+        for position, (_, change) in enumerate(rating_changes)
+        if change >= 125
+    ]
+    if not increases:
+        start_position = 0
+    else:
+        start_position = increases[-2 if len(increases) > 1 else -1] + 8
+
+    return [
+        placements[transition_index]
+        for transition_index, _ in rating_changes[start_position:]
+    ]
+
+
 def calculate_average_placement(
-    ratings: List[float], timestamps: Optional[Sequence] = None
+    ratings: List[float],
+    timestamps: Optional[Sequence] = None,
+    region: Optional[str] = None,
 ) -> float:
     """
     Calculate the average placement from an array of ratings.
@@ -132,7 +168,9 @@ def calculate_average_placement(
     Returns:
         Average placement (returns NaN if fewer than 2 ratings)
     """
-    placements = calculate_placements(ratings, timestamps)
+    placements = _calibrated_placements(
+        ratings, calculate_placements(ratings, timestamps, region)
+    )
 
     if len(placements) == 0:
         return float("nan")
@@ -144,6 +182,7 @@ def calculate_placements_with_average(
     ratings: List[float],
     precision: int = 2,
     timestamps: Optional[Sequence] = None,
+    region: Optional[str] = None,
 ) -> dict:
     """
     Calculate both placements array and average placement.
@@ -157,12 +196,13 @@ def calculate_placements_with_average(
     Returns:
         Dictionary with 'placements' (list) and 'average' (float) keys
     """
-    placements = calculate_placements(ratings, timestamps)
+    placements = calculate_placements(ratings, timestamps, region)
+    calibrated_placements = _calibrated_placements(ratings, placements)
 
-    if len(placements) == 0:
+    if len(calibrated_placements) == 0:
         average = float("nan")
     else:
-        average = sum(placements) / len(placements)
+        average = sum(calibrated_placements) / len(calibrated_placements)
 
     # Round average if it's a valid number
     if isinstance(average, float) and not math.isnan(average):
